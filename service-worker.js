@@ -1,4 +1,4 @@
-const CACHE = 'camera-v23';
+const CACHE = 'camera-v24';
 const ASSETS = [
   './', 'index.html', 'style.css', 'app.js', 'i18n.js', 'icons.js', 'gif-encoder.js', 'exif-writer.js', 'mp4-muxer.js', 'scanner.js', 'getting_started.html',
   'language/vi.lang', 'language/en.lang', 'vendor/mwc.js',

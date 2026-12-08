@@ -302,12 +302,122 @@
     return box('mvex', mehd, ...children.map(c => mvexSlice.slice(c.start, c.end)));
   }
 
+
+  /* ---------- Chuyển fMP4 (moof/mdat của MediaRecorder) thành MP4 thường ----------
+     Google Photos / nhiều trình xem từ chối fMP4: cần moov đầy đủ (stts/stsc/stsz/stco/stss/ctts) và mdat liền. */
+  const rd = (d, o) => d.getUint32(o, false);
+  function tableBox(type, version, flags, count, rowWords, fill) {
+    const b = new Uint8Array(16 + count * rowWords * 4), dv = new DataView(b.buffer);
+    dv.setUint32(0, b.byteLength); b.set(str4(type), 4); dv.setUint8(8, version); dv.setUint32(12, count);
+    fill(dv, 16); return b;
+  }
+  function defragment(src) {
+    const top = parseBoxes(src), moovBox = top.find(b => b.type === 'moov');
+    const dv = new DataView(src.buffer, src.byteOffset, src.byteLength);
+    const mkids = parseBoxes(src, moovBox.start + moovBox.hdr, moovBox.end);
+    const mvhdB = mkids.find(b => b.type === 'mvhd');
+    const mvVer = src[mvhdB.start + mvhdB.hdr];
+    const movieTs = rd(dv, mvhdB.start + mvhdB.hdr + (mvVer === 1 ? 20 : 12)) || 1000;
+    const trex = {};
+    const mvex = mkids.find(b => b.type === 'mvex');
+    if (mvex) for (const t of parseBoxes(src, mvex.start + mvex.hdr, mvex.end)) if (t.type === 'trex') { const p = t.start + t.hdr + 4; trex[rd(dv, p)] = { sdi: rd(dv, p + 4), dur: rd(dv, p + 8), size: rd(dv, p + 12), flags: rd(dv, p + 16) }; }
+    const tracks = {};
+    const traks = mkids.filter(b => b.type === 'trak');
+    for (const tk of traks) {
+      const kids = parseBoxes(src, tk.start + tk.hdr, tk.end), tkhd = kids.find(b => b.type === 'tkhd');
+      const id = rd(dv, tkhd.start + tkhd.hdr + (src[tkhd.start + tkhd.hdr] === 1 ? 20 : 12));
+      tracks[id] = { box: tk, id, samples: [], chunks: [], t0: null };
+    }
+    /* đọc moof */
+    const parts = [];   /* các mảnh dữ liệu theo thứ tự mdat mới */
+    let rel = 0;
+    for (const mf of top.filter(b => b.type === 'moof')) {
+      for (const tf of parseBoxes(src, mf.start + mf.hdr, mf.end)) {
+        if (tf.type !== 'traf') continue;
+        let T = null, def = null, base = mf.start, decode = null;
+        for (const c of parseBoxes(src, tf.start + tf.hdr, tf.end)) {
+          const p = c.start + c.hdr, fl = rd(dv, p) & 0xffffff, ver = src[p];
+          if (c.type === 'tfhd') {
+            T = tracks[rd(dv, p + 4)]; if (!T) break;
+            const tx = trex[T.id] || { sdi: 1, dur: 0, size: 0, flags: 0 }; def = { ...tx }; let q = p + 8;
+            if (fl & 1) { base = rd(dv, q) * 4294967296 + rd(dv, q + 4); q += 8; }
+            if (fl & 2) { def.sdi = rd(dv, q); q += 4; } if (fl & 8) { def.dur = rd(dv, q); q += 4; }
+            if (fl & 0x10) { def.size = rd(dv, q); q += 4; } if (fl & 0x20) { def.flags = rd(dv, q); q += 4; }
+          } else if (c.type === 'tfdt' && T) {
+            decode = ver === 1 ? rd(dv, p + 4) * 4294967296 + rd(dv, p + 8) : rd(dv, p + 4);
+            if (T.t0 === null) T.t0 = decode;
+          } else if (c.type === 'trun' && T) {
+            const n = rd(dv, p + 4); let q = p + 8, dOff = null, firstFl = null;
+            if (fl & 1) { dOff = dv.getInt32(q); q += 4; } if (fl & 4) { firstFl = rd(dv, q); q += 4; }
+            let pos = base + (dOff === null ? (T.next || 0) : dOff), total = 0; const first = T.samples.length;
+            for (let i = 0; i < n; i++) {
+              const dur = fl & 0x100 ? rd(dv, q) : def.dur; if (fl & 0x100) q += 4;
+              const size = fl & 0x200 ? rd(dv, q) : def.size; if (fl & 0x200) q += 4;
+              let sf = fl & 0x400 ? rd(dv, q) : (i === 0 && firstFl !== null ? firstFl : def.flags); if (fl & 0x400) q += 4;
+              if (i === 0 && firstFl !== null && !(fl & 0x400)) sf = firstFl;
+              let cto = 0; if (fl & 0x800) { cto = ver === 1 ? dv.getInt32(q) : rd(dv, q); q += 4; }
+              T.samples.push({ dur, size, sync: !(sf & 0x10000), cto }); total += size;
+            }
+            T.next = pos + total - base;
+            T.chunks.push({ first, count: n, off: rel });
+            parts.push(src.subarray(pos, pos + total)); rel += total;
+          }
+        }
+      }
+    }
+    const mdat = concat(...parts);
+    const ftyp = top.find(b => b.type === 'ftyp'); const ftypB = ftyp ? src.slice(ftyp.start, ftyp.end) : box('ftyp', str4('isom'), u32(0), str4('isom'));
+    /* dựng lại từng trak */
+    let maxDur = 0;
+    const newTraks = traks.map(tk => {
+      const T = Object.values(tracks).find(x => x.box === tk), S = T.samples;
+      const kids = parseBoxes(src, tk.start + tk.hdr, tk.end);
+      const mdia = kids.find(b => b.type === 'mdia'), mk = parseBoxes(src, mdia.start + mdia.hdr, mdia.end);
+      const mdhd = mk.find(b => b.type === 'mdhd'), minf = mk.find(b => b.type === 'minf');
+      const ik = parseBoxes(src, minf.start + minf.hdr, minf.end), stbl = ik.find(b => b.type === 'stbl');
+      const sk = parseBoxes(src, stbl.start + stbl.hdr, stbl.end), stsd = sk.find(b => b.type === 'stsd');
+      const hdlr = mk.find(b => b.type === 'hdlr'), isVideo = String.fromCharCode(...src.subarray(hdlr.start + hdlr.hdr + 8, hdlr.start + hdlr.hdr + 12)) === 'vide';
+      const mver = src[mdhd.start + mdhd.hdr], ts = rd(dv, mdhd.start + mdhd.hdr + (mver === 1 ? 20 : 12)) || 1000;
+      let dur = 0; for (const x of S) dur += x.dur;
+      /* stts (RLE) */
+      const runs = []; for (const x of S) { const l = runs[runs.length - 1]; if (l && l[1] === x.dur) l[0]++; else runs.push([1, x.dur]); }
+      const stts = tableBox('stts', 0, 0, runs.length, 2, (d, o) => runs.forEach((r, i) => { d.setUint32(o + i * 8, r[0]); d.setUint32(o + i * 8 + 4, r[1]); }));
+      const cruns = []; for (const x of S) { const l = cruns[cruns.length - 1]; if (l && l[1] === x.cto) l[0]++; else cruns.push([1, x.cto]); }
+      const ctts = cruns.length > 1 || (cruns[0] && cruns[0][1] !== 0) ? tableBox('ctts', cruns.some(r => r[1] < 0) ? 1 : 0, 0, cruns.length, 2, (d, o) => cruns.forEach((r, i) => { d.setUint32(o + i * 8, r[0]); d.setInt32(o + i * 8 + 4, r[1]); })) : null;
+      const syncs = []; S.forEach((x, i) => { if (x.sync) syncs.push(i + 1); });
+      const stss = isVideo && syncs.length && syncs.length < S.length ? tableBox('stss', 0, 0, syncs.length, 1, (d, o) => syncs.forEach((v, i) => d.setUint32(o + i * 4, v))) : null;
+      const sruns = []; T.chunks.forEach((c, i) => { const l = sruns[sruns.length - 1]; if (!l || l[1] !== c.count) sruns.push([i + 1, c.count]); });
+      const stsc = tableBox('stsc', 0, 0, sruns.length, 3, (d, o) => sruns.forEach((r, i) => { d.setUint32(o + i * 12, r[0]); d.setUint32(o + i * 12 + 4, r[1]); d.setUint32(o + i * 12 + 8, 1); }));
+      const stsz = new Uint8Array(20 + S.length * 4), zv = new DataView(stsz.buffer); zv.setUint32(0, stsz.byteLength); stsz.set(str4('stsz'), 4); zv.setUint32(16, S.length); S.forEach((x, i) => zv.setUint32(20 + i * 4, x.size));
+      const stco = tableBox('stco', 0, 0, T.chunks.length, 1, (d, o) => T.chunks.forEach((c, i) => d.setUint32(o + i * 4, c.off)));   /* tương đối mdat, dịch sau */
+      const newStbl = box('stbl', src.slice(stsd.start, stsd.end), stts, ...(ctts ? [ctts] : []), ...(stss ? [stss] : []), stsc, stsz, stco);
+      const newMinf = box('minf', ...ik.filter(b => b.type !== 'stbl').map(b => src.slice(b.start, b.end)), newStbl);
+      const md = src.slice(mdhd.start, mdhd.end), mdv = new DataView(md.buffer);
+      const mdp = mdhd.hdr + 4; if (mver === 1) { mdv.setUint32(mdp + 20, Math.floor(dur / 4294967296)); mdv.setUint32(mdp + 24, dur >>> 0); } else mdv.setUint32(mdp + 12, dur >>> 0);
+      const newMdia = box('mdia', md, ...mk.filter(b => b.type !== 'mdhd' && b.type !== 'minf').map(b => src.slice(b.start, b.end)), newMinf);
+      const movieDur = Math.round(dur / ts * movieTs), t0 = Math.round((T.t0 || 0) / ts * movieTs);
+      maxDur = Math.max(maxDur, movieDur + t0);
+      const th = kids.find(b => b.type === 'tkhd'), tb = src.slice(th.start, th.end), tdv = new DataView(tb.buffer), tver = tb[th.hdr];
+      if (tver === 1) { tdv.setUint32(th.hdr + 4 + 24, Math.floor((movieDur + t0) / 4294967296)); tdv.setUint32(th.hdr + 4 + 28, (movieDur + t0) >>> 0); } else tdv.setUint32(th.hdr + 4 + 16, (movieDur + t0) >>> 0);
+      tb[th.hdr + 3] |= 3;   /* enabled + in-movie */
+      const edts = t0 > 0 ? box('edts', fullBox('elst', 0, 0, u32(2), u32(t0), u32(0xffffffff), u32(0x00010000), u32(movieDur), u32(0), u32(0x00010000))) : null;
+      return box('trak', tb, ...(edts ? [edts] : []), ...kids.filter(b => b.type !== 'tkhd' && b.type !== 'mdia' && b.type !== 'edts').map(b => src.slice(b.start, b.end)), newMdia);
+    });
+    const mv = src.slice(mvhdB.start, mvhdB.end), mvv = new DataView(mv.buffer), mvp = mvhdB.hdr + 4;
+    if (mvVer === 1) { mvv.setUint32(mvp + 20, Math.floor(maxDur / 4294967296)); mvv.setUint32(mvp + 24, maxDur >>> 0); } else mvv.setUint32(mvp + 12, maxDur >>> 0);   /* v0: duration ở mvp + 12 */
+    const others = mkids.filter(b => !['mvhd', 'trak', 'mvex', 'udta', 'meta'].includes(b.type)).map(b => src.slice(b.start, b.end));
+    let moov = box('moov', mv, ...newTraks, ...others);
+    const dataStart = ftypB.byteLength + moov.byteLength + 8;
+    moov = shiftChunkOffsets(moov, dataStart);
+    return { bytes: concat(ftypB, moov, concat(u32(8 + mdat.byteLength), str4('mdat'), mdat)), durationSec: maxDur / movieTs };
+  }
+
   /* Đóng gói lại MP4 (hoặc WebM fallback sang MP4 container) với đầy đủ metadata chuẩn Google Photos */
   async function finalizeMp4(blob, opts = {}) {
     const now = opts.date || new Date();
     const macSec = Math.floor(now.getTime() / 1000) + MAC_EPOCH_OFFSET;
     const dev = detectDeviceInfo();
-    const durationSec = opts.durationSec || 0;
+    let durationSec = opts.durationSec || 0;
     const meta = {
       title: opts.title || `Video ${formatLocalIsoDate(now).slice(0, 19).replace('T', ' ')}`,
       creationDate: formatLocalIsoDate(now),
@@ -321,8 +431,13 @@
     };
 
     const ab = await blob.arrayBuffer();
-    const src = new Uint8Array(ab);
-    const top = parseBoxes(src);
+    let src = new Uint8Array(ab);
+    let top = parseBoxes(src);
+    /* fMP4 (MediaRecorder) → MP4 thường trước: Google Photos không đọc được fMP4 */
+    if (top.some(b => b.type === 'moof') && top.some(b => b.type === 'moov')) {
+      try { const d = defragment(src); src = d.bytes; top = parseBoxes(src); if (d.durationSec > 0) durationSec = d.durationSec; }
+      catch (e) { console.warn('defragment:', e); }
+    }
 
     const moovBox = top.find(b => b.type === 'moov');
     const mdatBoxes = top.filter(b => b.type === 'mdat');
