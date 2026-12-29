@@ -1088,7 +1088,7 @@ document.addEventListener('dragstart', e => e.preventDefault());
   if (S.mode === 'scan' && S.sub.scan === 'qr') qrStart();
   scanSync();
   await sleep(Math.max(0, 900 - (performance.now() - t0)));
-  $('#splash').classList.add('out');
+  if (window.LoadingScreen) LoadingScreen.finish();
   const first = store.get('camera.gsPending') === '1' || (store.get('camera.gsDone') !== '1' && !FOLDERS.length);
   if (first) openGettingStarted(); else { if (FOLDERS.length) store.set('camera.gsDone', '1'); syncFolders(); }
 })();
