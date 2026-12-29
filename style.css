@@ -72,12 +72,6 @@ button { font: inherit; color: inherit; border: 0; background: none; padding: 0;
 md-icon { font-variation-settings: "FILL" 0, "wght" 400, "opsz" 24; }
 .ms { font-family: "Material Symbols Outlined"; font-style: normal; line-height: 1; display: inline-block; font-variation-settings: "FILL" 1, "wght" 400, "opsz" 24; }
 
-/* ---------- Splash ---------- */
-#splash { position: fixed; inset: 0; z-index: 100; display: grid; place-items: center; background: var(--surface); transition: opacity .5s var(--ease); }
-#splash.out { opacity: 0; pointer-events: none; }
-#splash img { width: 132px; height: 132px; border-radius: 40px; animation: pop .9s var(--spring); }
-@keyframes pop { from { transform: scale(.5); opacity: 0; } }
-
 /* ---------- Bố cục ---------- */
 #app {
   position: fixed; inset: 0;
